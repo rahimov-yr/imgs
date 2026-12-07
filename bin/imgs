@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# imgs — collect several images, then paste them all into the terminal at once.
+#
+#   imgs add     Super+Shift+A  add the image in the clipboard to the stack
+#                               (a copied picture, a screenshot, or image files copied in Files)
+#   imgs paste   Super+Shift+V  put the paths of all collected images into the clipboard
+#                               as text, then empty the stack → Ctrl+Shift+V in the terminal
+#   imgs list                   show what is in the stack
+#   imgs clear                  empty the stack
+#   imgs history                show pasted groups (manage them in the panel → История)
+#   imgs shot                   take an area screenshot straight into the stack
+#   imgs panel   Super+Shift+I  open / close the image panel (auto-collects copied images)
+#
+# Images are kept in ~/Pictures/clip-stack/ (files older than 7 days are deleted).
+
+set -u
+DIR="$HOME/Pictures/clip-stack"
+STACK="$DIR/.stack"
+mkdir -p "$DIR"
+touch "$STACK"
+HISTPY="$HOME/.local/bin/imgs_history.py"
+python3 "$HISTPY" cleanup 2>/dev/null
+
+note() { notify-send -a imgs -t 2000 -i image-x-generic "$1" "${2:-}" 2>/dev/null; echo "$1 ${2:-}"; }
+count() { grep -c . "$STACK" 2>/dev/null || true; }
+newname() { echo "$DIR/img-$(date +%Y%m%d-%H%M%S)-$RANDOM.png"; }
+
+add_file() { # add an existing image file by path
+  local f="$1"
+  [ -f "$f" ] || return 1
+  case "${f,,}" in *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp) ;; *) return 1 ;; esac
+  grep -qxF "$f" "$STACK" || echo "$f" >> "$STACK"
+}
+
+cmd_add() {
+  if [ $# -gt 0 ]; then                       # imgs add file1 file2 ...
+    local n=0; for f in "$@"; do add_file "$(realpath "$f")" && n=$((n+1)); done
+    note "Добавлено: $n" "В стопке: $(count)"; return
+  fi
+  local types; types="$(wl-paste --list-types 2>/dev/null)"
+  local t
+  for t in image/png image/jpeg image/webp image/gif image/bmp; do
+    if grep -qx "$t" <<<"$types"; then
+      local f; f="$(newname)"
+      f="${f%.png}.${t#image/}"
+      wl-paste --no-newline --type "$t" > "$f"
+      if [ -s "$f" ]; then
+        # skip if it is the same picture as the last one added (double press)
+        local last; last="$(tail -n1 "$STACK")"
+        if [ -n "$last" ] && [ -f "$last" ] && cmp -s "$last" "$f"; then
+          rm -f "$f"; note "Это изображение уже в стопке" "В стопке: $(count)"; return
+        fi
+        echo "$f" >> "$STACK"
+        note "Изображение добавлено" "В стопке: $(count)"
+      else
+        rm -f "$f"; note "Не удалось прочитать изображение"
+      fi
+      return
+    fi
+  done
+  if grep -qx 'text/uri-list' <<<"$types"; then   # files copied in the file manager
+    local n=0 u p
+    while IFS= read -r u; do
+      u="${u%$'\r'}"; [[ "$u" == file://* ]] || continue
+      p="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.argv[1][7:]))' "$u")"
+      add_file "$p" && n=$((n+1))
+    done < <(wl-paste --type text/uri-list 2>/dev/null)
+    note "Файлов добавлено: $n" "В стопке: $(count)"; return
+  fi
+  note "В буфере нет изображения" "Сначала скопируйте картинку"
+}
+
+cmd_paste() {
+  local paths=() f
+  while IFS= read -r f; do [ -f "$f" ] && paths+=("$f"); done < "$STACK"
+  if [ ${#paths[@]} -eq 0 ]; then note "Стопка пуста" "Добавьте картинки: Super+Shift+A"; return 1; fi
+  local text=""
+  for f in "${paths[@]}"; do
+    if [[ "$f" =~ [[:space:]\'\"\\\(\)\&\;\$] ]]; then text+="$(printf '%q' "$f") "; else text+="$f "; fi
+  done
+  printf '%s' "$text" | wl-copy
+  python3 "$HISTPY" add cli "${paths[@]}"
+  : > "$STACK"
+  note "${#paths[@]} изображ. готовы" "Ctrl+Shift+V в терминале"
+}
+
+cmd_list() {
+  local f i=0
+  while IFS= read -r f; do i=$((i+1)); echo "$i. $f"; done < "$STACK"
+  [ $i -eq 0 ] && echo "Стопка пуста"
+}
+
+cmd_shot() {
+  local f; f="$(newname)"
+  flameshot gui --raw > "$f" 2>/dev/null
+  if [ -s "$f" ]; then echo "$f" >> "$STACK"; note "Скриншот добавлен" "В стопке: $(count)"; else rm -f "$f"; fi
+}
+
+case "${1:-paste}" in
+  add)   shift; cmd_add "$@" ;;
+  paste) cmd_paste ;;
+  list|ls) cmd_list ;;
+  clear) : > "$STACK"; note "Стопка очищена" ;;
+  shot)  cmd_shot ;;
+  history) python3 "$HISTPY" list ;;
+  panel) exec "$HOME/.local/bin/imgs-panel" ;;
+  -h|--help|help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "imgs add | paste | list | clear | shot"; exit 1 ;;
+esac

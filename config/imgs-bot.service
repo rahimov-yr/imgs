@@ -1,0 +1,12 @@
+[Unit]
+Description=imgs Telegram bot (images -> imgs panel)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/imgs-bot
+Restart=always
+RestartSec=10
+MemoryMax=150M
+
+[Install]
+WantedBy=default.target

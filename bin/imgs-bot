@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""imgs-bot — Telegram bot: forward/send images to it and they land in the imgs panel
+(~/Pictures/clip-stack/.stack). Runs on this laptop (long polling, stdlib only).
+
+Config: ~/.config/imgs-bot/env  →  TOKEN=...   OWNER_ID=... (set automatically by the first /start)
+Commands in the chat: /paste (send to the terminal), /count, /clear
+"""
+import json, os, sys, time, shlex, subprocess, threading, urllib.request, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import imgs_history
+
+CONF_DIR = os.path.expanduser("~/.config/imgs-bot")
+CONF = os.path.join(CONF_DIR, "env")
+DIR = os.path.expanduser("~/Pictures/clip-stack")
+STACK = os.path.join(DIR, ".stack")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+def load_conf():
+    conf = {}
+    if os.path.exists(CONF):
+        for line in open(CONF):
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.strip().split("=", 1)
+                conf[k.strip()] = v.strip().strip('"\'')
+    return conf
+
+
+def save_conf(conf):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(CONF, "w") as f:
+        f.write("".join(f"{k}={v}\n" for k, v in conf.items()))
+    os.chmod(CONF, 0o600)
+
+
+conf = load_conf()
+TOKEN = conf.get("TOKEN") or sys.exit("No TOKEN in ~/.config/imgs-bot/env")
+API = f"https://api.telegram.org/bot{TOKEN}/"
+
+
+def api(method, http_timeout=60, **params):
+    data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
+                                   for k, v in params.items()}).encode()
+    with urllib.request.urlopen(API + method, data, timeout=http_timeout) as r:
+        return json.load(r)["result"]
+
+
+def read_stack():
+    try:
+        return [l.strip() for l in open(STACK) if l.strip() and os.path.isfile(l.strip())]
+    except OSError:
+        return []
+
+
+def write_stack(items):
+    os.makedirs(DIR, exist_ok=True)
+    with open(STACK, "w") as f:
+        f.write("".join(p + "\n" for p in items))
+
+
+_seq = [0]
+_seq_lock = threading.Lock()
+
+
+def next_seq():
+    with _seq_lock:
+        _seq[0] += 1
+        return f"{os.getpid() % 1000}{_seq[0]:04d}"
+
+
+def download(file_id, ext):
+    info = api("getFile", file_id=file_id)
+    path = os.path.join(DIR, f"img-{time.strftime('%Y%m%d-%H%M%S')}-tg{next_seq()}{ext}")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"
+    os.makedirs(DIR, exist_ok=True)
+    with urllib.request.urlopen(url, timeout=60) as r, open(path, "wb") as f:
+        f.write(r.read())
+    return path
+
+
+def image_of(msg):
+    """(file_id, extension) of the image in a message, or None."""
+    if msg.get("photo"):
+        return msg["photo"][-1]["file_id"], ".jpg"          # biggest size
+    doc = msg.get("document")
+    if doc and (doc.get("mime_type", "").startswith("image/") or doc.get("file_name", "").lower().endswith(IMG_EXT)):
+        name = doc.get("file_name", "")
+        ext = os.path.splitext(name)[1].lower() or "." + doc.get("mime_type", "image/png").split("/")[1]
+        return doc["file_id"], ext
+    if msg.get("sticker") and not msg["sticker"].get("is_animated") and not msg["sticker"].get("is_video"):
+        return msg["sticker"]["file_id"], ".webp"
+    return None
+
+
+def to_terminal(items):
+    out = subprocess.run(["tmux", "list-clients", "-F", "#{client_activity} #{pane_id}"],
+                         capture_output=True, text=True, timeout=5).stdout
+    rows = sorted((l.split() for l in out.splitlines() if l.strip()), key=lambda r: int(r[0]))
+    if not rows:
+        raise RuntimeError("tmux не открыт")
+    text = " ".join(shlex.quote(p) for p in items) + " "
+    subprocess.run(["tmux", "load-buffer", "-b", "imgs", "-"], input=text.encode(), check=True, timeout=5)
+    subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", "imgs", "-t", rows[-1][1]], check=True, timeout=5)
+
+
+POOL = ThreadPoolExecutor(max_workers=6)
+STACK_LOCK = threading.Lock()
+
+
+def bar(done, total, width=12):
+    full = round(width * done / total) if total else width
+    return "▰" * full + "▱" * (width - full)
+
+
+def notify(title, body, icon="image-x-generic"):
+    try:
+        subprocess.Popen(["notify-send", "-a", "Мои картинки", "-i", icon, "-t", "4000", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+class Batch:
+    """One progress message in the chat for images that arrive together (an album, a forward)."""
+    def __init__(self, chat):
+        self.chat, self.lock = chat, threading.Lock()
+        self.total = self.done = self.failed = 0
+        self.paths = []           # (message_id, path)
+        self.msg_id = None
+        self.last_edit = 0.0
+        self.finished_at = None
+        self.dirty = False
+
+    def text(self):
+        if self.done + self.failed < self.total:
+            pct = int(100 * self.done / self.total)
+            return f"⏳ Загружаю картинки… {self.done} / {self.total}\n{bar(self.done, self.total)}  {pct}%"
+        on_panel = len(read_stack())
+        t = f"✅ Готово: {self.done} {plural(self.done)} на панели\n{bar(1, 1)}  100%\n\nВсего на панели: {on_panel} · /paste — в терминал"
+        if self.failed:
+            t += f"\n⚠️ Не скачалось: {self.failed}"
+        return t
+
+    def show(self, force=False):
+        with self.lock:
+            if not force and time.time() - self.last_edit < 0.8:
+                self.dirty = True
+                return
+            self.last_edit, self.dirty = time.time(), False
+            text = self.text()
+            try:
+                if self.msg_id is None:
+                    self.msg_id = api("sendMessage", chat_id=self.chat, text=text,
+                                      disable_notification="true")["message_id"]
+                else:
+                    api("editMessageText", chat_id=self.chat, message_id=self.msg_id, text=text)
+            except Exception as e:
+                if "not modified" not in str(e):
+                    print("progress error:", e, file=sys.stderr, flush=True)
+
+
+def plural(n):
+    if n % 10 == 1 and n % 100 != 11:
+        return "картинка"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "картинки"
+    return "картинок"
+
+
+batches = {}
+batches_lock = threading.Lock()
+
+
+def current_batch(chat):
+    with batches_lock:
+        b = batches.get(chat)
+        # keep using the same message while busy, or for 4 s after finishing (late parts of an album)
+        if b is None or (b.finished_at and time.time() - b.finished_at > 4):
+            b = batches[chat] = Batch(chat)
+        b.finished_at = None
+        b.total += 1
+        return b
+
+
+def fetch(batch, mid, file_id, ext):
+    try:
+        for attempt in range(4):
+            try:
+                path = download(file_id, ext); break
+            except Exception:
+                if attempt == 3: raise
+                time.sleep(1 + attempt)
+        with STACK_LOCK:
+            items = read_stack(); items.append(path); write_stack(items)
+        with batch.lock:
+            batch.done += 1; batch.paths.append((mid, path))
+    except Exception as e:
+        print("download error:", e, file=sys.stderr, flush=True)
+        with batch.lock:
+            batch.failed += 1
+    finished = False
+    with batch.lock:
+        if batch.done + batch.failed == batch.total:
+            batch.finished_at, finished = time.time(), True
+            ordered = [p for _, p in sorted(batch.paths)]
+    if finished:
+        with STACK_LOCK:   # keep the album order on the panel
+            items = [p for p in read_stack() if p not in ordered] + [p for p in ordered if os.path.isfile(p)]
+            write_stack(items)
+        batch.show(force=True)
+        if batch.done:
+            notify(f"✅ {batch.done} {plural(batch.done)} из Telegram",
+                   f"На панели: {len(read_stack())} · Super+Shift+I — открыть", icon=ordered[0])
+    else:
+        batch.show()
+
+
+def flusher():
+    """Push the last throttled progress update."""
+    while True:
+        time.sleep(0.5)
+        with batches_lock:
+            bs = list(batches.values())
+        for b in bs:
+            if b.dirty and b.finished_at is None:
+                b.show()
+
+
+def say(chat, text):
+    api("sendMessage", chat_id=chat, text=text)
+
+
+def handle(msg):
+    chat = msg["chat"]["id"]
+    uid = msg.get("from", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    owner = conf.get("OWNER_ID")
+
+    if not owner:
+        if text.startswith("/start"):
+            conf["OWNER_ID"] = str(uid); save_conf(conf)
+            say(chat, "Готово, бот теперь ваш.\n\nПересылайте сюда картинки (можно выделить много и «Переслать») — "
+                      "они появятся на панели на ноутбуке.\n\n/paste — вставить все в терминал\n/count — сколько сейчас\n/clear — очистить")
+        return
+    if str(uid) != owner:
+        return  # strangers are ignored
+
+    cmd = text.split("@")[0].split()[0].lower() if text.startswith("/") else ""
+    if cmd == "/start":
+        say(chat, "Пересылайте картинки сюда.\n/paste — в терминал, /count — сколько, /clear — очистить")
+    elif cmd == "/count":
+        say(chat, f"На панели: {len(read_stack())}")
+    elif cmd == "/clear":
+        write_stack([]); say(chat, "Очищено")
+    elif cmd == "/paste":
+        items = read_stack()
+        if not items:
+            say(chat, "Панель пуста"); return
+        try:
+            to_terminal(items)
+            imgs_history.add_group(items, "bot")
+            write_stack([]); say(chat, f"Отправлено в терминал: {len(items)}")
+        except Exception as e:
+            say(chat, f"Не получилось: {e}")
+    else:
+        img = image_of(msg)
+        if not img:
+            if not msg.get("media_group_id"):
+                say(chat, "Пришлите картинку (фото или файл-изображение)")
+            return
+        batch = current_batch(chat)
+        if batch.msg_id is None and batch.total == 1:
+            batch.show(force=True)          # show the progress message right away
+        POOL.submit(fetch, batch, msg["message_id"], *img)
+
+
+def main():
+    api("setMyCommands", commands=[
+        {"command": "paste", "description": "Вставить все картинки в терминал"},
+        {"command": "count", "description": "Сколько картинок на панели"},
+        {"command": "clear", "description": "Очистить панель"},
+    ])
+    threading.Thread(target=flusher, daemon=True).start()
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 50, "allowed_updates": ["message"]}
+            if offset:
+                params["offset"] = offset
+            for upd in api("getUpdates", http_timeout=70, **params):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    try:
+                        handle(upd["message"])
+                    except Exception as e:
+                        print("handle error:", e, file=sys.stderr, flush=True)
+        except Exception as e:
+            print("poll error:", e, file=sys.stderr, flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

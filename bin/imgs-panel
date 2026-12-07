@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""imgs-panel — a small always-on-top strip that collects every image you copy
+(Telegram «Копировать изображение», browser, screenshots, files dragged in) and
+lets you view them, select them and send them to the terminal in one go.
+
+Shares its list with the `imgs` command (~/Pictures/clip-stack/.stack).
+Runs under XWayland so it can stay on top and see clipboard changes while unfocused.
+"""
+import os, sys, time, hashlib, shlex, subprocess, urllib.parse
+
+os.environ["GDK_BACKEND"] = "x11"
+import gi, warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango, Gio
+import signal
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import imgs_history
+
+DIR = os.path.expanduser("~/Pictures/clip-stack")
+STACK = os.path.join(DIR, ".stack")
+PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "imgs-panel.pid")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+THUMB_H = 110
+
+CSS = b"""
+window { background: rgba(24,24,27,0.96); border-radius: 14px; }
+.bar { padding: 6px 8px 4px 12px; }
+.title { color: #e4e4e7; font-weight: 600; font-size: 13px; margin-right: 6px; }
+.hint { color: #71717a; font-size: 12px; }
+button { background: transparent; border: none; box-shadow: none; color: #a1a1aa;
+         padding: 4px 7px; min-height: 26px; min-width: 26px; border-radius: 8px; }
+button:hover { background: rgba(255,255,255,0.08); color: #fafafa; }
+button:checked { background: rgba(59,130,246,0.18); color: #93c5fd; }
+button:disabled { color: #3f3f46; }
+button.primary { background: #3b82f6; color: white; padding: 4px 12px; }
+button.primary:hover { background: #2563eb; }
+button.primary:disabled { background: #27272a; color: #52525b; }
+.sep { background: #3f3f46; min-width: 1px; margin: 6px 4px; }
+.tile { border: 2px solid transparent; border-radius: 9px; }
+.tile.sel { border-color: #3b82f6; }
+.del { padding: 0; min-height: 20px; min-width: 20px; margin: 4px; border-radius: 10px;
+       background: rgba(0,0,0,0.7); color: #fff; font-size: 11px; }
+.del:hover { background: #ef4444; }
+.empty { color: #71717a; font-size: 12px; padding: 14px 4px; }
+.group { background: rgba(255,255,255,0.03); border-radius: 10px; padding: 8px 10px; margin: 0 8px 6px 8px; }
+.glabel { color: #a1a1aa; font-size: 12px; }
+.mini { border-radius: 6px; }
+button.danger:hover { color: #f87171; background: rgba(239,68,68,0.12); }
+button.small { padding: 2px 6px; min-height: 22px; min-width: 22px; }
+"""
+
+def md5(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def new_name(ext="png"):
+    return os.path.join(DIR, f"img-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}{int(time.time()*1000)%100000}.{ext}")
+
+
+class Panel(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="imgs")
+        os.makedirs(DIR, exist_ok=True)
+        open(STACK, "a").close()
+        self.items = []          # list of paths
+        self.selected = set()
+        self.hashes = {}
+        self.stack_mtime = 0
+        self.ignore_until = 0
+        self.auto = True
+        self.collapsed = False
+
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.set_decorated(False)
+        self.set_focus_on_map(False)
+        self.stick()
+        prov = Gtk.CssProvider(); prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, 800)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+
+        # --- top bar (drag the window by it)
+        bar_ev = Gtk.EventBox()
+        bar_ev.connect("button-press-event", self.on_bar_press)
+        bar = Gtk.Box(spacing=6); bar.get_style_context().add_class("bar")
+        bar_ev.add(bar); root.pack_start(bar_ev, False, False, 0)
+        self.title = Gtk.Label(); self.title.get_style_context().add_class("title")
+        bar.pack_start(self.title, False, False, 0)
+
+        def ibtn(icon, tip, cb, toggle=False, label=None, cls=None):
+            b = Gtk.ToggleButton() if toggle else Gtk.Button()
+            box = Gtk.Box(spacing=5)
+            box.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON), False, False, 0)
+            if label:
+                box.pack_start(Gtk.Label(label=label), False, False, 0)
+            b.add(box); b.set_tooltip_text(tip)
+            if cls: b.get_style_context().add_class(cls)
+            b.connect("toggled" if toggle else "clicked", cb)
+            return b
+
+        self.auto_btn = ibtn("emblem-synchronizing-symbolic", "", self.on_auto, toggle=True)
+        self.auto_btn.set_active(True); self.on_auto(self.auto_btn)
+        self.add_btn = ibtn("list-add-symbolic", "Добавить картинку из буфера", lambda *_: self.grab_clipboard(manual=True))
+        self.hist_btn = ibtn("document-open-recent-symbolic", "История вставок", self.on_history_toggle, toggle=True)
+        for b in (self.auto_btn, self.add_btn, self.hist_btn):
+            bar.pack_start(b, False, False, 0)
+
+        self.close_btn = ibtn("window-close-symbolic", "Спрятать (значок в верхней панели остаётся)", lambda *_: self.toggle_visible(False))
+        self.fold_btn = ibtn("view-pin-symbolic", "Закрепить: не прятать при клике мимо", self.on_pin, toggle=True)
+        self.pinned = False
+        self.term_btn = ibtn("utilities-terminal-symbolic", "", self.on_terminal, label="В терминал", cls="primary")
+        self.copy_btn = ibtn("edit-copy-symbolic", "", self.on_copy)
+        self.del_btn = ibtn("user-trash-symbolic", "Убрать с панели", self.on_delete)
+        self.all_btn = ibtn("edit-select-all-symbolic", "Выбрать все", self.on_select_all)
+        sep = Gtk.Box(); sep.get_style_context().add_class("sep")
+        for b in (self.close_btn, self.fold_btn, sep, self.term_btn, self.copy_btn, self.del_btn, self.all_btn):
+            bar.pack_end(b, False, False, 0)
+
+        # --- thumbnails
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self.scroller.set_min_content_height(THUMB_H + 14)
+        self.scroller.set_propagate_natural_width(True)
+        self.scroller.set_max_content_width(900)
+        self.strip = Gtk.Box(spacing=6); self.strip.set_margin_start(10); self.strip.set_margin_end(10); self.strip.set_margin_bottom(10)
+        self.strip.set_valign(Gtk.Align.START)
+        self.scroller.add(self.strip)
+        root.pack_start(self.scroller, False, False, 0)
+        self.hint = Gtk.Label()   # kept for compatibility, not shown
+
+        # --- history view (hidden until «История»)
+        self.hist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.hist_scroller = Gtk.ScrolledWindow()
+        self.hist_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.hist_scroller.set_min_content_height(300)
+        self.hist_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.hist_scroller.add(self.hist_list)
+        self.hist_box.pack_start(self.hist_scroller, True, True, 0)
+        hb = Gtk.Box(spacing=6); hb.set_margin_start(8); hb.set_margin_end(8); hb.set_margin_bottom(8)
+        self.hist_info = Gtk.Label(); self.hist_info.get_style_context().add_class("hint")
+        hb.pack_start(self.hist_info, False, False, 0)
+        clr = Gtk.Button(label="Очистить всё"); clr.get_style_context().add_class("danger"); clr.get_style_context().add_class("small")
+        clr.connect("clicked", self.on_history_clear)
+        hb.pack_end(clr, False, False, 0)
+        self.hist_box.pack_start(hb, False, False, 0)
+        root.pack_start(self.hist_box, True, True, 0)
+        self.hist_mtime = None
+        self.clear_armed = 0
+
+        # drag & drop of files (Telegram, Files, browser)
+        self.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
+        self.drag_dest_add_uri_targets(); self.drag_dest_add_image_targets()
+        self.connect("drag-data-received", self.on_drop)
+
+        self.clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.clip.connect("owner-change", self.on_owner_change)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.load_stack(force=True)
+        GLib.timeout_add(700, self.poll_stack)
+        self.set_resizable(False)
+        self.hist_box.set_no_show_all(True)
+        self.show_all()
+        self.resize(1, 1)
+        self.place()
+        self.hidden_at = 0
+        self.connect("focus-out-event", self.on_focus_out)
+
+    # ---------- window
+    def toggle_visible(self, show=None, t=None):
+        if show is None:
+            # a click on the icon right after the panel hid itself (that click caused the focus-out) = close
+            show = not self.get_visible() and time.time() - self.hidden_at > 0.4
+        if show:
+            self.resize(1, 1); self.show(); self.place()
+            self.present_with_time(t or Gtk.get_current_event_time() or 0)
+        else:
+            self.hide()
+
+    def on_focus_out(self, *_):
+        if not self.pinned and self.get_visible():
+            # hide like a menu when you click somewhere else
+            GLib.timeout_add(120, self._hide_if_unfocused)
+        return False
+
+    def _hide_if_unfocused(self):
+        if not self.is_active() and not self.pinned and self.get_visible():
+            self.hidden_at = time.time()
+            self.hide()
+        return False
+
+    def on_pin(self, b):
+        self.pinned = b.get_active()
+        b.set_tooltip_text("Закреплено — нажмите, чтобы панель пряталась при клике мимо" if self.pinned
+                           else "Закрепить: не прятать при клике мимо")
+
+    def place(self):
+        mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
+        g = mon.get_geometry()
+        w, _ = self.get_size()
+        x = g.x + g.width - w - 340
+        icon = getattr(self, "tray", None)
+        if icon is not None:
+            ok, _scr, area, _o = icon.icon.get_geometry()
+            if ok and area.width > 0:
+                x = area.x + area.width // 2 - w // 2
+        x = max(g.x + 8, min(x, g.x + g.width - w - 8))
+        self.move(x, g.y + 36)   # drops down under the top-bar icon
+
+    def on_bar_press(self, w, ev):
+        if ev.button == 1:
+            self.begin_move_drag(ev.button, int(ev.x_root), int(ev.y_root), ev.time)
+
+    def on_auto(self, b):
+        self.auto = b.get_active()
+        b.set_tooltip_text("Авто-сбор включён: каждая скопированная картинка попадает сюда" if self.auto
+                           else "Авто-сбор выключен — нажмите, чтобы включить")
+
+    # ---------- stack file
+    def save_stack(self):
+        with open(STACK, "w") as f:
+            f.write("".join(p + "\n" for p in self.items))
+        self.stack_mtime = os.path.getmtime(STACK)
+
+    def load_stack(self, force=False):
+        try:
+            mt = os.path.getmtime(STACK)
+        except OSError:
+            open(STACK, "a").close(); mt = os.path.getmtime(STACK)
+        if not force and mt == self.stack_mtime:
+            return
+        self.stack_mtime = mt
+        with open(STACK) as f:
+            items = [l.strip() for l in f if l.strip() and os.path.isfile(l.strip())]
+        added = len([p for p in items if p not in self.items])
+        self.items = items
+        self.selected &= set(items)
+        for p in items:
+            if p not in self.hashes:
+                self.hashes[p] = md5(p)
+        self.refresh()
+        if added and not force:
+            self.flash(f"✅ +{added} — всего {len(items)}")
+
+    def poll_stack(self):
+        self.load_stack()
+        if self.hist_btn.get_active():
+            try:
+                mt = os.path.getmtime(imgs_history.HIST)
+            except OSError:
+                mt = 0
+            if mt != self.hist_mtime:
+                self.refresh_history()
+        return True
+
+    # ---------- history
+    def on_history_toggle(self, b):
+        on = b.get_active()
+        self.scroller.set_visible(not on)
+        for wdg in (self.all_btn, self.del_btn, self.copy_btn, self.term_btn):
+            wdg.set_visible(not on)
+        if on:
+            self.refresh_history(); self.hist_box.set_no_show_all(False); self.hist_box.show_all()
+        else:
+            self.hist_box.hide()
+        self.resize(1, 1)
+
+    def refresh_history(self):
+        try:
+            self.hist_mtime = os.path.getmtime(imgs_history.HIST)
+        except OSError:
+            self.hist_mtime = 0
+        for c in self.hist_list.get_children():
+            self.hist_list.remove(c)
+        groups = imgs_history.load()
+        total = sum(len(g["paths"]) for g in groups)
+        self.hist_info.set_text(f"Групп: {len(groups)} · картинок: {total}")
+        if not groups:
+            lbl = Gtk.Label(label="История пуста — сюда попадает всё, что вы вставили в терминал или скопировали")
+            lbl.get_style_context().add_class("empty")
+            self.hist_list.pack_start(lbl, False, False, 0)
+        for g in groups:
+            self.hist_list.pack_start(self.make_group(g), False, False, 0)
+        self.hist_list.show_all()
+
+    def make_group(self, g):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.get_style_context().add_class("group")
+        head = Gtk.Box(spacing=6)
+        lbl = Gtk.Label(label=imgs_history.label(g)); lbl.get_style_context().add_class("glabel")
+        lbl.set_xalign(0); lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        head.pack_start(lbl, True, True, 0)
+        def btn(icon, tip, cb, cls=None):
+            b = Gtk.Button(); b.add(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON)); b.set_tooltip_text(tip)
+            b.get_style_context().add_class("small")
+            if cls: b.get_style_context().add_class(cls)
+            b.connect("clicked", lambda *_: cb(g)); head.pack_start(b, False, False, 0)
+        btn("edit-undo-symbolic", "Вернуть на панель", self.hist_restore)
+        btn("edit-copy-symbolic", "Скопировать пути → Ctrl+Shift+V", lambda g: self.copy_paths(g["paths"]))
+        btn("utilities-terminal-symbolic", "Вставить ещё раз в терминал", lambda g: self.send_terminal(g["paths"]))
+        btn("user-trash-symbolic", "Удалить группу и её картинки", self.hist_delete, "danger")
+        box.pack_start(head, False, False, 0)
+        flow = Gtk.FlowBox(); flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(12); flow.set_column_spacing(6); flow.set_row_spacing(6)
+        for p in g["paths"]:
+            try:
+                img = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(p, -1, 64, True))
+            except GLib.Error:
+                img = Gtk.Image.new_from_icon_name("image-missing", Gtk.IconSize.DIALOG)
+            ev = Gtk.EventBox(); ev.add(img); ev.get_style_context().add_class("mini")
+            ev.set_tooltip_text(f"{os.path.basename(p)}\nДвойной клик — открыть")
+            ev.connect("button-press-event", self.on_mini_click, p)
+            flow.add(ev)
+        box.pack_start(flow, False, False, 0)
+        return box
+
+    def on_mini_click(self, w, ev, p):
+        if ev.type == Gdk.EventType._2BUTTON_PRESS:
+            subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def hist_restore(self, g):
+        n = sum(1 for p in g["paths"] if self.add_path(p))
+        self.save_stack(); self.refresh()
+        self.flash(f"На панель вернулось: {n}" if n else "Они уже на панели")
+
+    def hist_delete(self, g):
+        imgs_history.delete_group(g["id"])
+        self.refresh_history(); self.flash("Группа удалена")
+
+    def on_history_clear(self, *_):
+        if time.time() - self.clear_armed > 3:       # ask for a second click instead of a dialog
+            self.clear_armed = time.time()
+            self.flash("Нажмите ещё раз, чтобы удалить всю историю"); return
+        self.clear_armed = 0
+        imgs_history.clear(); self.refresh_history(); self.flash("История очищена")
+
+    def add_path(self, p):
+        if not os.path.isfile(p) or not p.lower().endswith(IMG_EXT):
+            return False
+        h = md5(p)
+        if p in self.items or (h and h in {self.hashes.get(x) for x in self.items}):
+            return False
+        self.hashes[p] = h
+        self.items.append(p)
+        return True
+
+    # ---------- clipboard
+    def on_owner_change(self, clip, ev):
+        if self.auto and time.time() > self.ignore_until:
+            GLib.timeout_add(120, lambda: (self.grab_clipboard(), False)[1])
+
+    def grab_clipboard(self, manual=False):
+        def got_targets(clip, atoms, n=None):
+            names = [str(a) for a in (atoms or [])]
+            if any(n.startswith("image/") for n in names):
+                clip.request_image(got_image)
+            elif "text/uri-list" in names:
+                clip.request_uris(got_uris)
+            elif manual:
+                self.flash("В буфере нет картинки")
+
+        def got_image(clip, pixbuf):
+            if pixbuf is None:
+                return
+            p = new_name()
+            pixbuf.savev(p, "png", [], [])
+            if self.add_path(p):
+                self.save_stack(); self.refresh(); self.flash(f"Добавлено ({len(self.items)})")
+            else:
+                os.remove(p)
+                if manual: self.flash("Эта картинка уже есть")
+
+        def got_uris(clip, uris):
+            n = 0
+            for u in uris or []:
+                if u.startswith("file://") and self.add_path(urllib.parse.unquote(u[7:])):
+                    n += 1
+            if n:
+                self.save_stack(); self.refresh(); self.flash(f"Добавлено файлов: {n}")
+
+        self.clip.request_targets(got_targets)
+
+    def on_drop(self, w, ctx, x, y, data, info, t):
+        n = 0
+        for u in data.get_uris() or []:
+            if u.startswith("file://") and self.add_path(urllib.parse.unquote(u[7:])):
+                n += 1
+        if not n:
+            pb = data.get_pixbuf()
+            if pb is not None:
+                p = new_name(); pb.savev(p, "png", [], [])
+                n = 1 if self.add_path(p) else 0
+        if n:
+            self.save_stack(); self.refresh(); self.flash(f"Добавлено: {n}")
+
+    # ---------- view
+    def flash(self, text):
+        self.title.set_text(text)
+        GLib.timeout_add(1600, lambda: (self.update_title(), False)[1])
+
+    def update_title(self):
+        n, s = len(self.items), len(self.selected)
+        if self.hist_btn.get_active():
+            self.title.set_text("История")
+        else:
+            self.title.set_text(f"{s} из {n}" if s else (str(n) if n else "Картинки"))
+        target = "выбранные" if s else "все"
+        self.copy_btn.set_tooltip_text(f"Скопировать {target} как пути → Ctrl+Shift+V в терминале")
+        self.term_btn.set_tooltip_text(f"Вставить {target} в tmux, туда где вы печатали последним")
+        self.all_btn.set_tooltip_text("Снять выбор" if s and s == n else "Выбрать все")
+        for b in (self.copy_btn, self.term_btn, self.del_btn, self.all_btn):
+            b.set_sensitive(n > 0)
+
+    def refresh(self):
+        for c in self.strip.get_children():
+            self.strip.remove(c)
+        if not self.items:
+            lbl = Gtk.Label(label="Скопируйте картинку или перешлите её боту — она появится здесь")
+            lbl.get_style_context().add_class("empty")
+            self.strip.pack_start(lbl, False, False, 0)
+        for i, p in enumerate(self.items, 1):
+            self.strip.pack_start(self.make_tile(i, p), False, False, 0)
+        self.strip.show_all()
+        if not self.hist_btn.get_active():
+            self.resize(1, 1)
+            if self.get_visible():
+                GLib.idle_add(lambda: (self.place(), False)[1])
+        self.update_title()
+        if getattr(self, "tray", None):
+            self.tray.set_count(len(self.items))
+        GLib.idle_add(self.scroll_end)
+
+    def scroll_end(self):
+        adj = self.scroller.get_hadjustment(); adj.set_value(adj.get_upper())
+        return False
+
+    def make_tile(self, i, p):
+        ov = Gtk.Overlay()
+        try:
+            img = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(p, -1, THUMB_H, True))
+        except GLib.Error:
+            img = Gtk.Image.new_from_icon_name("image-missing", Gtk.IconSize.DIALOG)
+        ev = Gtk.EventBox(); ev.add(img)
+        ev.get_style_context().add_class("tile")
+        if p in self.selected:
+            ev.get_style_context().add_class("sel")
+        ev.set_tooltip_text("Клик — выбрать · двойной клик — открыть")
+        ev.connect("button-press-event", self.on_tile_click, p)
+        ov.add(ev)
+        x = Gtk.Button(label="✕"); x.get_style_context().add_class("del")
+        x.set_halign(Gtk.Align.END); x.set_valign(Gtk.Align.START)
+        x.set_tooltip_text("Убрать"); x.set_no_show_all(True)
+        x.connect("clicked", lambda *_: self.remove([p]))
+        ov.add_overlay(x)
+        # the ✕ shows only while the pointer is over the picture
+        outer = Gtk.EventBox(); outer.add(ov); outer.set_valign(Gtk.Align.START)
+        outer.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        outer.connect("enter-notify-event", lambda *_: x.show())
+        outer.connect("leave-notify-event", lambda w, e: e.detail == Gdk.NotifyType.INFERIOR or x.hide())
+        return outer
+
+    def on_tile_click(self, w, ev, p):
+        if ev.type == Gdk.EventType._2BUTTON_PRESS:
+            subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            return
+        if p in self.selected:
+            self.selected.discard(p); w.get_style_context().remove_class("sel")
+        else:
+            self.selected.add(p); w.get_style_context().add_class("sel")
+        self.update_title()
+
+    def on_select_all(self, *_):
+        if self.items and len(self.selected) == len(self.items):
+            self.selected.clear()
+        else:
+            self.selected = set(self.items)
+        self.refresh()
+
+    def chosen(self):
+        return [p for p in self.items if p in self.selected] if self.selected else list(self.items)
+
+    def remove(self, paths):
+        self.items = [p for p in self.items if p not in paths]
+        self.selected -= set(paths)
+        self.save_stack(); self.refresh()
+
+    def on_delete(self, *_):
+        self.remove(self.chosen())
+
+    # ---------- actions
+    @staticmethod
+    def as_text(paths):
+        return " ".join(shlex.quote(p) for p in paths) + " "
+
+    def copy_paths(self, paths):
+        self.ignore_until = time.time() + 1.5
+        self.clip.set_text(self.as_text(paths), -1); self.clip.store()
+        subprocess.run(["wl-copy"], input=self.as_text(paths).encode())  # also the Wayland clipboard
+        self.flash(f"Скопировано {len(paths)} — Ctrl+Shift+V")
+
+    def on_copy(self, *_):
+        paths = self.chosen()
+        if not paths:
+            return
+        self.copy_paths(paths)
+        imgs_history.add_group(paths, "copy")
+        self.remove(paths)
+        self.flash(f"Скопировано {len(paths)} — Ctrl+Shift+V · в истории")
+
+    def on_terminal(self, *_):
+        paths = self.chosen()
+        if paths and self.send_terminal(paths):
+            imgs_history.add_group(paths, "terminal")
+            self.remove(paths)
+            self.flash(f"Отправлено в терминал: {len(paths)} · в истории")
+
+    def send_terminal(self, paths):
+        try:
+            out = subprocess.run(["tmux", "list-clients", "-F", "#{client_activity} #{pane_id}"],
+                                 capture_output=True, text=True, timeout=3).stdout.split("\n")
+            rows = sorted((l.split() for l in out if l.strip()), key=lambda r: int(r[0]))
+            pane = rows[-1][1]
+            subprocess.run(["tmux", "load-buffer", "-b", "imgs", "-"], input=self.as_text(paths).encode(), check=True, timeout=3)
+            subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", "imgs", "-t", pane], check=True, timeout=3)
+        except Exception:
+            self.copy_paths(paths)
+            self.flash("tmux не найден — пути скопированы, Ctrl+Shift+V")
+            return False
+        self.flash(f"Отправлено в терминал: {len(paths)}")
+        return True
+
+
+class Tray:
+    """Top-bar icon (legacy tray icon: one click → show / hide the panel).
+    The number of images on the panel is drawn on the icon."""
+
+    def __init__(self, on_click):
+        self.icon = Gtk.StatusIcon()
+        self.icon.set_title("Картинки")
+        self.icon.connect("activate", lambda *_: on_click())
+        self.icon.connect("popup-menu", lambda *_: on_click())
+        self.icon.connect("size-changed", lambda *_: (self.draw(), True)[1])
+        self.n = 0
+        self.draw()
+        self.icon.set_visible(True)
+
+    def set_count(self, n):
+        if n != self.n:
+            self.n = n; self.draw()
+
+    def draw(self):
+        import cairo, io
+        size = self.icon.get_size() or 32
+        size = max(size, 16)
+        try:
+            info = Gtk.IconTheme.get_default().lookup_icon("image-x-generic-symbolic", int(size * 0.8), 0)
+            icon_pb, _ = info.load_symbolic(Gdk.RGBA(0.93, 0.93, 0.93, 1), None, None, None)
+        except Exception:
+            icon_pb = None
+        base = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
+        base.fill(0)
+        if icon_pb is not None:
+            iw, ih = icon_pb.get_width(), icon_pb.get_height()
+            icon_pb.composite(base, (size - iw) // 2, (size - ih) // 2, iw, ih, (size - iw) // 2, (size - ih) // 2,
+                              1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
+        if self.n:
+            # draw the blue number badge with cairo, hand it over as PNG (no gi-cairo needed)
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+            cr = cairo.Context(surf)
+            txt = str(self.n) if self.n < 100 else "99+"
+            r = size * 0.27
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(size * 0.38)
+            ext = cr.text_extents(txt)
+            w = max(2 * r, ext.width + size * 0.18)
+            x0, y0 = size - w, size - 2 * r
+            cr.set_source_rgb(0.23, 0.51, 0.96)
+            cr.new_sub_path()
+            cr.arc(x0 + r, y0 + r, r, 1.5708, 4.7124); cr.arc(x0 + w - r, y0 + r, r, -1.5708, 1.5708)
+            cr.close_path(); cr.fill()
+            cr.set_source_rgb(1, 1, 1)
+            cr.move_to(x0 + (w - ext.width) / 2 - ext.x_bearing, y0 + r - ext.height / 2 - ext.y_bearing)
+            cr.show_text(txt)
+            buf = io.BytesIO(); surf.write_to_png(buf)
+            loader = GdkPixbuf.PixbufLoader.new_with_type("png"); loader.write(buf.getvalue()); loader.close()
+            badge = loader.get_pixbuf()
+            badge.composite(base, 0, 0, size, size, 0, 0, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+        self.icon.set_tooltip_text(f"Картинки: {self.n}" if self.n else "Картинки")
+        self.icon.set_from_pixbuf(base)
+
+
+def main():
+    # a second launch (Super+Shift+I) shows / hides the running panel
+    try:
+        pid = int(open(PIDFILE).read())
+        os.kill(pid, 0)
+        if "--hidden" not in sys.argv:
+            os.kill(pid, signal.SIGUSR1)
+        return
+    except (OSError, ValueError):
+        pass
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+    try:
+        panel = Panel()
+        panel.tray = Tray(lambda: panel.toggle_visible())
+        panel.tray.set_count(len(panel.items))
+        if panel.get_visible():
+            GLib.timeout_add(600, lambda: (panel.place(), False)[1])
+        if "--hidden" in sys.argv:
+            panel.hide()
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (panel.toggle_visible(), True)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (Gtk.main_quit(), False)[1])
+        Gtk.main()
+    finally:
+        try:
+            if int(open(PIDFILE).read()) == os.getpid():
+                os.remove(PIDFILE)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    main()

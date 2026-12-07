@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=imgs panel
+Comment=Панель для сбора скопированных картинок
+Exec=@HOME@/.local/bin/imgs-panel --hidden
+Icon=image-x-generic
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5
+NoDisplay=false
